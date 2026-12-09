@@ -3,12 +3,18 @@ import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
 from backend import Engine
+from locations import GEO, LANDMARKS, ALIASES, nearest_spot, parse_coordinates
+from map_view import route_map
 import subprocess
 
 st.set_page_config(page_title='台中行程最佳化', page_icon='🧭', layout='wide')
 st.markdown('''<style>
 .block-container {max-width: 1220px; padding-top: 2rem; padding-bottom: 3rem;}
-[data-testid="stMetric"] {border:1px solid #DCE9E9; border-radius:14px; padding:16px; background:#F7FAFA;}
+[data-testid="stMetric"] {border:1px solid #DCE9E9; border-radius:14px; padding:16px; background:#F7FAFA !important; color:#183139 !important;}
+[data-testid="stMetricLabel"], [data-testid="stMetricLabel"] *,
+[data-testid="stMetricValue"], [data-testid="stMetricValue"] * {color:#183139 !important; opacity:1 !important; -webkit-text-fill-color:#183139 !important;}
+[data-testid="stMetricLabel"], [data-testid="stMetricLabel"] * {font-weight:600;}
+[data-testid="stMetricDelta"] {font-weight:600;}
 .hero {background:linear-gradient(115deg,#103B48,#087F8C); border-radius:20px; padding:28px 32px; color:#fff; margin-bottom:20px;}
 .hero h1 {font-size:2rem; color:#fff; margin:5px 0; padding:0;}
 .hero p {margin:7px 0 0; color:#D6F0EE;}
@@ -47,40 +53,70 @@ def timeline(plan, days):
     fig.update_layout(barmode='overlay',height=max(230,90+days*66),margin=dict(l=10,r=10,t=10,b=40),xaxis=dict(range=[540,1290],tickvals=list(range(540,1291,120)),ticktext=[clock(x) for x in range(540,1291,120)],title='時間'),yaxis=dict(categoryorder='array',categoryarray=[f'Day {d}' for d in range(days,0,-1)]),font=dict(size=12))
     return fig
 
-def route(plan, config):
-    fig=go.Figure()
-    selected=config['ids']; visited={p['id'] for p in plan['steps']}
-    remaining=[spots[i] for i in selected if i not in visited]
-    if remaining:
-        fig.add_trace(go.Scatter(x=[s['x'] for s in remaining],y=[s['y'] for s in remaining],mode='markers',name='未安排',marker=dict(color='#AAB9BF',size=8),text=[name(s['id']) for s in remaining],hovertemplate='%{text}<extra></extra>'))
-    for d in range(1,config['days']+1):
-        steps=[p for p in plan['steps'] if p['day']==d]
-        if not steps: continue
-        locations=[spots[p['id']] for p in steps]
-        fig.add_trace(go.Scatter(x=[config['x']]+[s['x'] for s in locations],y=[config['y']]+[s['y'] for s in locations],mode='lines+markers+text',text=['']+[str(i+1) for i in range(len(steps))],textposition='top center',customdata=['每日起點']+[name(p['id'])+' '+clock(p['start']) for p in steps],hovertemplate='%{customdata}<extra></extra>',name=f'Day {d}',line=dict(color=COLORS[(d-1)%len(COLORS)],width=2.5),marker=dict(size=11)))
-    fig.add_trace(go.Scatter(x=[config['x']],y=[config['y']],mode='markers',marker=dict(symbol='diamond',size=15,color='#173B48'),name='起點',hovertemplate='每日起點<extra></extra>'))
-    fig.update_layout(height=500,margin=dict(l=10,r=10,t=10,b=10),xaxis_title='模型 X 座標',yaxis_title='模型 Y 座標',yaxis=dict(scaleanchor='x',scaleratio=1),legend=dict(orientation='h',y=1.1))
-    return fig
+def start_label(i):
+    p=spots[i]
+    aliases=ALIASES.get(i,'')
+    return f"{name(i)} / {p['name'].replace('_',' ')} {aliases} · ({p['x']}, {p['y']})"
 
 with st.sidebar:
     st.header('01 / 行程設定')
     st.caption('預設值與你的 C++ 版本相同')
     preset=st.radio('景點選擇模式', ['全部 28 個景點','自訂景點','10 景點實驗組'],key='preset')
-    with st.form('config'):
-        days=st.number_input('旅遊天數',1,7,4 if preset=='10 景點實驗組' else 2,key=f'days_{preset}')
-        if preset=='自訂景點':
-            picked=st.multiselect('想造訪的景點',ids,default=[0,6,48,17,16],format_func=label)
-        elif preset=='10 景點實驗組':
-            picked=[0,6,83,48,77,72,125,17,16,108]
-            st.caption('已選取原本的 10 景點實驗組。')
+    days=st.number_input('旅遊天數',1,7,4 if preset=='10 景點實驗組' else 2,key=f'days_{preset}')
+    if preset=='自訂景點':
+        picked=st.multiselect('想造訪的景點',ids,default=[0,6,48,17,16],format_func=label)
+    elif preset=='10 景點實驗組':
+        picked=[0,6,83,48,77,72,125,17,16,108]
+        st.caption('已選取原本的 10 景點實驗組。')
+    else:
+        picked=ids
+    with st.expander('起點與成本設定',expanded=True):
+        mode=st.radio('起點設定方式',['搜尋地點名稱','輸入地理經緯度','手動模型 X / Y'])
+        start_id=None; requested_point=None; start_request=''; valid_start=True
+        if mode=='搜尋地點名稱':
+            options=ids+list(LANDMARKS)
+            selected=st.selectbox('出發地名稱（可輸入關鍵字搜尋）',options,index=options.index(0),format_func=lambda i: start_label(i) if isinstance(i,int) else i,key='start_place')
+            if isinstance(selected,int):
+                start_id=selected; start_request=name(selected)
+            else:
+                start_request=selected; requested_point=LANDMARKS[selected]
+                start_id, dist=nearest_spot(requested_point,spots)
+                st.caption(f'最近資料庫景點：{name(start_id)} · 直線約 {dist:.2f} km')
+            x,y=spots[start_id]['x'],spots[start_id]['y']
+            st.caption('可搜尋資料庫 28 個景點與內建常用地標；其他地點請使用經緯度模式。')
+        elif mode=='輸入地理經緯度':
+            st.caption('可在地圖網站點選公共地標並複製「緯度, 經度」，自動尋找最近的資料庫景點。')
+            raw=st.text_input('緯度, 經度',value='24.137, 120.687',key='geo_input')
+            try:
+                requested_point=parse_coordinates(raw)
+                start_id,dist=nearest_spot(requested_point,spots)
+                start_request='自訂地理座標'
+                x,y=spots[start_id]['x'],spots[start_id]['y']
+                st.caption(f'最近資料庫景點：{name(start_id)} · 直線約 {dist:.2f} km')
+            except ValueError as exc:
+                valid_start=False; x,y=9,11
+                st.warning(str(exc))
         else:
-            picked=ids
-        with st.expander('起點與成本設定',expanded=True):
             a,b=st.columns(2)
-            x=a.number_input('起點 X',0,30,9)
-            y=b.number_input('起點 Y',0,30,11)
-            budget=st.number_input('成本上限（0 = 不限制）',0.0,100000.0,0.0,step=50.0)
-        submitted=st.form_submit_button('開始最佳化',type='primary',use_container_width=True)
+            x=a.number_input('起點 X',0,30,9,key='manual_x')
+            y=b.number_input('起點 Y',0,30,11,key='manual_y')
+            matches=[i for i in ids if (spots[i]['x'],spots[i]['y'])==(x,y)]
+            if matches:
+                start_id=st.selectbox('此座標對應的景點（地圖顯示用）',matches,format_func=label,key=f'manual_match_{x}_{y}')
+                start_request=name(start_id)
+            else:
+                start_request='自訂模型座標'
+                st.caption('此模型座標沒有已知地理對應點，仍可求解，但地圖不顯示起點。')
+        if valid_start:
+            st.success(f"實際求解起點：{name(start_id) if start_id is not None else '自訂座標'}\n\nX = {x}　 Y = {y}")
+            if start_id is not None and start_id not in GEO:
+                st.caption('此景點有模型座標，但實際地理位置尚未確認。')
+            same_grid=[i for i in ids if i!=start_id and (spots[i]['x'],spots[i]['y'])==(x,y)]
+            if start_id is not None and same_grid:
+                st.caption('共用模型座標：'+'、'.join(name(i) for i in same_grid)+'。C++ 對這些起點的計算相同。')
+        st.caption('地理距離僅用來選起點；求解仍使用原 C++ 的模型距離。')
+        budget=st.number_input('成本上限（0 = 不限制）',0.0,100000.0,0.0,step=50.0)
+    submitted=st.button('開始最佳化',type='primary',use_container_width=True,disabled=not valid_start or not picked)
     st.divider()
     st.caption('每天 09:00–21:30｜4 分鐘 / km｜距離權重 3.0｜搜尋上限約 5 秒')
     st.caption('模型目標：先最大化景點數，再最小化成本。')
@@ -93,6 +129,7 @@ if submitted:
         try:
             with st.spinner('正在執行 DFS + Branch & Bound…'):
                 result=engine.solve(**config)
+            config.update(start_id=start_id,start_request=start_request,requested_point=requested_point)
             st.session_state['run']=(config,result)
         except (RuntimeError,ValueError,OSError,subprocess.SubprocessError) as e:
             st.error('求解失敗；請檢查輸入或伺服器資源。')
@@ -104,13 +141,13 @@ if 'run' not in st.session_state:
     a,b,c=st.columns(3)
     a.metric('景點資料庫',len(spots)); b.metric('預設旅遊天數','2 天'); c.metric('DFS 搜尋上限','5 秒')
     st.subheader('景點資料庫')
-    st.dataframe(pd.DataFrame([{'ID':i,'景點':name(i),'原始名稱':s['name'],'座標':f"({s['x']}, {s['y']})",'停留 (min)':s['duration'],'營業時間':f"{s['open']:02d}:00–{s['close']:02d}:00"} for i,s in spots.items()]),hide_index=True,use_container_width=True)
-    st.caption('以上為專題原始模擬資料，並非即時營業資訊或真實地圖。')
+    st.dataframe(pd.DataFrame([{'ID':i,'景點':name(i),'原始名稱':s['name'],'座標':f"({s['x']}, {s['y']})",'地圖定位':'已對應' if i in GEO else '待確認','停留 (min)':s['duration'],'營業時間':f"{s['open']:02d}:00–{s['close']:02d}:00"} for i,s in spots.items()]),hide_index=True,use_container_width=True)
+    st.caption('以上為專題原始模擬資料；地圖使用另建的概略經緯度對照，不代表即時營業資訊。')
     st.stop()
 
 config,result=st.session_state['run']; dfs=result['dfs']; greedy=result['greedy']; requested=result['requested']
 st.subheader('02 / 最佳化結果')
-st.caption(f"上次執行設定：{config['days']} 天 · {requested} 個景點 · 起點 ({config['x']}, {config['y']}) · 成本上限：{config['budget'] if config['budget']>0 else '不限'}")
+st.caption(f"上次執行設定：{config['days']} 天 · {requested} 個景點 · 起點 {name(config['start_id']) if config.get('start_id') is not None else '自訂模型座標'} ({config['x']}, {config['y']}) · 成本上限：{config['budget'] if config['budget']>0 else '不限'}")
 if result['timed_out']:
     st.warning('TIME LIMIT｜已達搜尋時間上限，顯示目前找到的最佳可行解，尚未證明全域最優。')
 else:
@@ -138,9 +175,19 @@ with itinerary_tab:
         st.write('、'.join(missing) if missing else '所有選取景點皆已安排。')
     st.download_button('下載行程 CSV',df.to_csv(index=False).encode('utf-8-sig'),file_name='itinerary.csv',mime='text/csv')
 with route_tab:
-    st.caption('使用 C++ 原始 X/Y 網格座標；線段只表示走訪順序，不是實際道路或 GPS 路線。每日從同一個起點出發。')
+    st.caption('真實台中地圖｜每日不同顏色、滑鼠移到景點可查看走訪順序與時間。只標概略位置，不代表道路導航；成本與距離仍沿用 C++ 模型。')
     route_choice=st.radio('路線來源',['DFS + Branch & Bound','Greedy 初始解'],horizontal=True,key='route_choice')
-    st.plotly_chart(route(dfs if route_choice.startswith('DFS') else greedy,config),use_container_width=True,key='route')
+    map_plan=dfs if route_choice.startswith('DFS') else greedy
+    fig,missing,has_start=route_map(map_plan,config,spots,name,COLORS,clock)
+    st.plotly_chart(fig,use_container_width=True,key='route')
+    if not has_start:
+        st.caption('此模型起點尚無可靠地理座標，未在地圖上標示。')
+    if missing:
+        placed_in_plan={p['id'] for p in map_plan['steps']}
+        with st.expander(f'尚未確認地理位置的景點（{len(missing)}）',expanded=any(i in placed_in_plan for i in missing)):
+            st.write('、'.join(f'{name(i)}（ID {i}'+('，已排入行程' if i in placed_in_plan else '，未安排')+'）' for i in missing))
+            st.caption('保留原 C++ 景點及結果，不任意指定地理位置。')
+    st.caption('底圖 © OpenStreetMap contributors；經緯度為公開地標的概略位置。')
 with comparison_tab:
     st.caption('同一組輸入下，比較 C++ 求解器的 Greedy 初始化結果與 DFS 最終結果。先比較景點數，相同時才比較總成本。')
     def per(p,k): return f"{p[k]/p['visited']:.2f}" if p['visited'] else '—'
