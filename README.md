@@ -111,6 +111,13 @@
 
 完整程式碼在 "Greedy_v2.cpp" 。
 
+
+### 五、實驗結果
+
+<img width="1053" height="400" alt="image" src="https://github.com/user-attachments/assets/18b276a9-c225-4a11-badd-3f3c10c65402" />
+<img width="1082" height="287" alt="image" src="https://github.com/user-attachments/assets/933cedc6-bcca-426a-b14f-62f9c0fdc98a" />
+
+
 ### 四、 結論與未來展望
 
 本系統在不更動核心貪婪排程與時間窗檢核邏輯的前提下，成功完成了從網格最短路到景點間有向公里距離矩陣的轉換，並整合了矩陣輸出、使用者客製化參數設定與 28 個景點資料。後續若需進一步提升規劃品質，可朝「依時段動態調整公里或通行時間權重」、「針對自選景點提供更強的覆蓋率或最佳化搜尋策略（如局部搜尋或動態規劃）」以及「將景點與距離資料外部化為檔案讀取」等方向持續擴充。
